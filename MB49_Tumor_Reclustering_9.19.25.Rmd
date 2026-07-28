@@ -1,0 +1,1450 @@
+---
+title: "MB49 Tumor scRNAseq Analysis"
+author: "Kristen Gilley"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+Set up working directory and packages
+```{r}
+setwd("/work/users/g/i/gilleykr/scRNA_MB49/saved_work")
+set.seed(4116)
+
+dir.create("~/Rlibs", showWarnings = FALSE)
+install.packages("Seurat", lib="~/Rlibs")
+
+.libPaths("~/R/x86_64-pc-linux-gnu-library/4.5")
+install.packages("BiocManager", lib="~/Rlibs")
+install.packages(c("Seurat", "ggplot", "cowplot", "SeuratObject", "Matrix"), lib="~/Rlibs")
+BiocManager::install("SingleR", lib="~/Rlibs")
+install.packages("hdf5r", dependencies = TRUE, lib="~/Rlibs" )
+
+BiocManager::install('glmGamPoi')
+BiocManager::install('Seurat')
+BiocManager::install("harmony", lib="~/Rlibs", force = TRUE)
+
+bioconductor.packages <- c("AUCell", "BiocParallel", "ComplexHeatmap", 
+                           "decoupleR", "fgsea", "ggtree", "GSEABase", 
+                           "GSVA", "Nebulosa", "scde", "singscore",
+                           "SummarizedExperiment", "UCell",
+                           "viper","sparseMatrixStats")
+
+for (i in bioconductor.packages) {
+  if (!requireNamespace(i, quietly = TRUE)) {
+    BiocManager::install(i, ask = F, update = F)
+  }
+}
+
+if (!requireNamespace("irGSEA", quietly = TRUE)) { 
+    devtools::install_github("chuiqin/irGSEA", force =T)
+}
+
+install.packages("doMC")
+```
+
+
+
+```{r}
+library(Seurat)
+library(SeuratObject)
+library(ggplot2)
+library(cowplot)
+library(hdf5r)
+
+
+MB49_H5 <- Read10X_h5("/work/users/g/i/gilleykr/scRNA_MB49/data/filtered_feature_bc_matrix.h5", use.names = TRUE, unique.features = TRUE)
+
+seurat_H5 <- CreateSeuratObject(counts = MB49_H5$`Gene Expression`)
+
+if ("Antibody Capture" %in% names(MB49_H5)) {
+  seurat_H5[["ADT"]] <- CreateAssayObject(counts = MB49_H5$`Antibody Capture`)
+}
+GetAssayData(seurat_H5[["ADT"]], layer ="counts")
+
+nrow(seurat_H5) #gene count
+ncol(seurat_H5) #cell count
+
+meta.seurat_h5 <- seurat_H5@meta.data
+dim(meta.seurat_h5)
+head(meta.seurat_h5)
+summary(meta.seurat_h5$nCount_RNA) #UMI counts
+summary(meta.seurat_h5$nFeature_RNA) #Number of unique genes identified
+```
+
+```{r}
+rownames(seurat_H5[["ADT"]])
+
+adt_labels <- c(
+  "TSB-Mm-01" = "control",
+  "TSB-Mm-02" = "control",
+  "TSB-Mm-03" = "control",
+  "TSB-Mm-04" = "ethanol",
+  "TSB-Mm-05" = "ethanol",
+ "TSB-Mm-06" = "ethanol"
+)
+
+seurat_H5 <- HTODemux(seurat_H5, assay = "ADT", positive.quantile = 0.99)
+
+seurat_H5$condition <- ifelse(
+  seurat_H5$ADT_classification %in% names(adt_labels),
+  adt_labels[seurat_H5$ADT_classification],
+  NA
+)
+```
+
+```{r}
+library(glmGamPoi)
+
+seurat_H5 <- Seurat::PercentageFeatureSet(seurat_H5, pattern = "^mt-|^MT-", col.name = "percent.mt") #calculating the percent mitochondrial RNA
+Seurat::VlnPlot(object = seurat_H5, features = c("nCount_RNA", "nFeature_RNA", "percent.mt"))
+
+# Cell filtering based on the thresholds set above
+seurat_filtered <- subset(
+  seurat_H5,
+  subset = nFeature_RNA > 200 &
+           nFeature_RNA < 7000 &
+           nCount_RNA > 500 &
+           nCount_RNA < 50000 &
+           percent.mt < 15 &
+           !is.na(condition)
+)
+
+```
+
+```{r}
+library(harmony)
+DefaultAssay(seurat_filtered) <- "RNA"
+
+seurat_norm <- SCTransform(
+  seurat_filtered,
+  verbose = FALSE,
+  return.only.var.genes = FALSE,
+)
+# Make sure the default assay is the same used for PCA
+DefaultAssay(seurat_norm) <- "SCT"
+
+# Run PCA if not already done
+seurat_norm <- RunPCA(seurat_norm, assay = "SCT", verbose = FALSE)
+
+ElbowPlot(seurat_norm, reduction = "pca")
+# Run Harmony on the SCT PCA embeddings
+seurat_harm <- RunHarmony(
+  object = seurat_norm,
+  group.by.vars = "condition",    # batch variable
+  reduction.use = "pca",
+  dims.use = 1:15,
+  reduction.save = "harmony",
+  project.dim = TRUE
+)
+
+# ------------------------------------------------------------
+# 3. Downstream dimensional reduction
+# ------------------------------------------------------------
+# seurat_harm_0.4 <- seurat_harm %>%
+#  RunUMAP(reduction = "harmony", dims = 1:15) %>%
+#  RunTSNE(reduction = "harmony", dims = 1:15) %>%
+#  FindNeighbors(reduction = "harmony", dims = 1:15) %>%
+#  FindClusters(resolution = 0.4)   # adjust resolution
+
+seurat_harm_0.2 <- seurat_harm %>%
+  RunUMAP(reduction = "harmony", dims = 1:15) %>%
+  RunTSNE(reduction = "harmony", dims = 1:15) %>%
+  FindNeighbors(reduction = "harmony", dims = 1:15) %>%
+  FindClusters(resolution = 0.2)   # adjust resolution
+
+#seurat_harm_0.25 <- seurat_harm %>%
+ # RunUMAP(reduction = "harmony", dims = 1:15) %>%
+ # RunTSNE(reduction = "harmony", dims = 1:15) %>%
+ # FindNeighbors(reduction = "harmony", dims = 1:15) %>%
+ # FindClusters(resolution = 0.25)   # adjust resolution
+# ------------------------------------------------------------
+# 4. Visualization
+# ------------------------------------------------------------
+library(viridis)
+my_cols <- viridis(n = 8, option = "C")
+
+DimPlot(seurat_harm_0.2, reduction = "umap", group.by = "condition", cols = c("seashell3", "salmon")) +
+  ggtitle("UMAP Clustering of MB49 Tumors \n Control Vs Ethanol")
+
+DimPlot(seurat_harm_0.2, reduction = "umap", group.by = "seurat_clusters", cols = my_cols, label = TRUE) +
+  ggtitle("UMAP Clustering of MB49 Tumors")
+
+
+
+```
+
+```{r}
+
+library(dplyr)
+
+cluster_markers <- FindAllMarkers(
+  seurat_harm_0.2,
+  only.pos = TRUE,
+  min.pct = 0.25,
+  logfc.threshold = 0.25
+)
+
+top20 <- cluster_markers %>%
+  group_by(cluster) %>%
+  dplyr::filter(avg_log2FC > 1) %>%
+  slice_head(n = 20) %>%
+  ungroup()
+
+pdf("Cluster_Heatmap_res0.2_9.22.pdf", width = 20, height = 10)
+DoHeatmap(seurat_harm_0.2, features = top20$gene, group.by = "seurat_clusters") +
+   theme(axis.text.y = element_text(size = 3)) 
+dev.off()
+
+top500 <- cluster_markers %>%
+  group_by(cluster) %>%
+  dplyr::filter(avg_log2FC > 1) %>%
+  slice_head(n = 500) %>%
+  ungroup()
+
+library(openxlsx)
+write.xlsx(top500, "top500_genes_by_cluster_res0.2.xlsx", rowNames = TRUE)
+
+
+VlnPlot(seurat_harm_0.2, features = "Cd3e", group.by = "seurat_clusters", pt.size = 0)
+VlnPlot(seurat_harm_0.2, features = "Csf3r", group.by = "seurat_clusters", pt.size = 0) #neutrophil marker
+VlnPlot(seurat_harm_0.2, features = "Cd19", group.by = "seurat_clusters", pt.size = 0)
+VlnPlot(seurat_harm_0.2, features = "Krt8", group.by = "seurat_clusters", pt.size = 0) #tumor cell marker
+VlnPlot(seurat_harm_0.2, features = "Krt18", group.by = "seurat_clusters", pt.size = 0)
+VlnPlot(seurat_harm_0.2, features = "Klrb1", group.by = "seurat_clusters", pt.size = 0)
+VlnPlot(seurat_harm_0.2, features = "Ncr1", group.by = "seurat_clusters", pt.size = 0) #NK cell marker
+VlnPlot(seurat_harm_0.2, features = "Gzmb", group.by = "seurat_clusters", pt.size = 0) 
+
+Idents(seurat_harm_0.2) <- "seurat_clusters"
+cluster_condition_table_all <- table(seurat_harm_0.2$seurat_clusters, seurat_harm_0.2$condition, seurat_harm_0.2$hash.ID)
+cluster_condition_table_all  <- as.data.frame(cluster_condition_table_all)
+colnames(cluster_condition_table_all) <- c("Cluster", "Condition", "Cell_Count", "Hash_ID")
+write.csv(cluster_condition_table_all,"/work/users/g/i/gilleykr/scRNA_MB49/saved_work/AllCellCluster_Quant_9.23.25.csv")
+```
+
+Subsetting the T cell Cluster (cluster 2)and performing Clustering to determine the different types of T cells 
+```{r}
+
+# 1) subset T cells
+tcell <- subset(seurat_harm_0.2, subset = seurat_clusters == "2")
+
+# 3) (re-)run SCTransform on the subset
+library(sctransform)
+tcell <- SCTransform(tcell, assay = "RNA", verbose = FALSE)
+
+# 4) PCA, neighbors, clustering
+tcell <- RunPCA(tcell, verbose = FALSE)
+ElbowPlot(tcell)  # check how many PCs to use
+tcell <- FindNeighbors(tcell, dims = 1:15)   # choose dims from ElbowPlot / JackStraw
+tcell <- FindClusters(tcell, resolution = 0.3) # try a grid of resolutions (0.2-1.2)
+tcell <- RunUMAP(tcell, dims = 1:15, verbose = FALSE)
+
+# 5) Inspect clusters and find markers
+DimPlot(tcell, label = TRUE, cols = my_cols) + ggtitle("T cell subclusters")
+DimPlot(tcell, group.by = "condition",  cols = c("seashell3", "salmon")) + ggtitle("T cell Subclusters \n Ethanol v Control")
+markers_tcell <- FindAllMarkers(tcell, only.pos = TRUE, min.pct = 0.1, logfc.threshold = 0.25)
+head(markers_tcell)
+
+install.packages("scCustomize")
+library(scCustomize)
+
+#Plotting a group of hand selected genes
+t_select <- c("Rorc","Gata3", "Tbx21", "Nfatc1","Irf4", "Cd69", "Sell","Cd44", "Tcf7", "Itgae", "Pdcd1", "Lag3", "Tigit", "Ccr7", "Il4ra", "Eomes", "Tox", "Foxp3", "Il10","Mki67", "Il2ra","Gzmk", "Ifng","Trgc1","Cd4", "Cd8a", "Cd3e")
+DotPlot_scCustom(tcell, features = t_select,flip_axes = T, x_lab_rotate = TRUE, colors_use = c("blue","gray","red")) + 
+  theme(axis.text.y = element_text(size = 8))
+
+VlnPlot(tcell, features = "Trgc1", group.by = "seurat_clusters", pt.size = 0)
+VlnPlot(tcell, features = "Cd4", group.by = "seurat_clusters", pt.size = 0)
+VlnPlot(tcell, features = "Cd8a", group.by = "seurat_clusters", pt.size = 0)
+
+
+top_genes <- markers_tcell %>%
+  group_by(cluster) %>%
+  slice_max(order_by = avg_log2FC, n = 10) %>%   # take top 10 per cluster
+  ungroup() %>%
+  distinct(gene, .keep_all = TRUE) %>%           # remove duplicates across clusters
+  pull(gene)
+
+
+# Put CD4 and CD8A/CD8B at the front if they exist in your dataset
+priority_genes <- c("Cd3e","Cd4", "Cd8a")
+other_genes <- setdiff(top_genes, priority_genes)
+ordered_genes <- c(priority_genes, setdiff(top_genes, priority_genes))
+
+# Now plot using ordered gene list
+pdf("TCell_Cluster_Dotplot_9.23.pdf", width = 20, height = 10)
+DotPlot_scCustom(tcell, features = ordered_genes,flip_axes = T, x_lab_rotate = TRUE) + 
+  theme(axis.text.y = element_text(size = 7))
+dev.off()
+
+Idents(tcell) <- "seurat_clusters"
+cluster_condition_table_tcell <- table(tcell$seurat_clusters, tcell$condition, tcell$hash.ID)
+cluster_condition_table_tcell  <- as.data.frame(cluster_condition_table_tcell)
+colnames(cluster_condition_table_tcell) <- c("Cluster", "Condition", "Cell_Count", "Hash_ID")
+write.csv(cluster_condition_table_tcell,"/work/users/g/i/gilleykr/scRNA_MB49/saved_work/TCellCluster_Quant_9.23.25.csv")
+
+FeaturePlot(tcell, feature = c("Cd36", "Alox5", "Ptgs2"))
+VlnPlot(tcell, features = "Itgae", group.by = "seurat_clusters", pt.size = 0) #cd103
+VlnPlot(tcell, features = "Prdm1", group.by = "seurat_clusters", pt.size = 0) #Blimp1
+VlnPlot(tcell, features = "Gzmk", group.by = "seurat_clusters", pt.size = 0) 
+VlnPlot(tcell, features = "Cd44", group.by = "seurat_clusters", pt.size = 0) 
+VlnPlot(tcell, features = "Sell", group.by = "seurat_clusters", pt.size = 0) 
+VlnPlot(tcell, features = "Runx3", group.by = "seurat_clusters", pt.size = 0) 
+VlnPlot(tcell, features = "Cd69", group.by = "seurat_clusters", pt.size = 0) 
+VlnPlot(tcell, features = "Hk2", group.by = "seurat_clusters", pt.size = 0) #glycolysis 
+VlnPlot(tcell, features = "Idh1", group.by = "seurat_clusters", pt.size = 0) #oxidative phos
+```
+
+
+Differential gene expession by cluster for ethanol and control
+```{r}
+
+library(openxlsx)
+
+# Set cluster identities from your Harmony metadata column
+Idents(seurat_harm_0.2) <- "seurat_clusters"
+
+# Your condition column name in meta data (replace if different)
+condition_col <- "condition"  # e.g., "ethanol" or "control"
+
+# Get all clusters
+clusters <- levels(Idents(seurat_harm_0.2))
+
+# Create a workbook
+wb <- createWorkbook()
+
+for (clust in clusters) {
+  cat("Processing cluster:", clust, "\n")
+  
+  # Subset cells belonging to this cluster
+  cells_in_cluster <- WhichCells(seurat_harm_0.2, idents = clust)
+  
+  # Subset the object for these cells
+  subset_obj <- subset(seurat_harm_0.2, cells = cells_in_cluster)
+  
+  # Check levels of the condition factor in this subset
+  print(table(subset_obj@meta.data[[condition_col]]))
+  
+  # Set condition as identity class for DE testing
+  Idents(subset_obj) <- condition_col
+  
+  # Run DE between conditions within this cluster
+  markers <- FindMarkers(subset_obj, ident.1 = "ethanol", ident.2 = "control",
+                         only.pos = FALSE,    # find both up/down regulated
+                         min.pct = 0.1,
+                         logfc.threshold = 0.1)
+  
+  # Add gene names as a column
+  markers$gene <- rownames(markers)
+  
+  # Add a sheet with cluster name
+  addWorksheet(wb, sheetName = paste0("Cluster_", clust))
+  
+  # Write the markers to that sheet
+  writeData(wb, sheet = paste0("Cluster_", clust), markers)
+}
+
+# Save the Excel file
+saveWorkbook(wb, file = "DEGs_ethanol_vs_control_per_cluster.xlsx", overwrite = TRUE)
+
+cat("Done! Excel file saved as DEGs_ethanol_vs_control_per_cluster.xlsx\n")
+
+
+```
+
+
+```{r}
+# Define condition column
+condition_col <- "condition"   # <-- change this to match your metadata column name
+
+# Get all clusters
+clusters_tcell <- levels(Idents(tcell))
+
+# Create a workbook
+wb_t <- createWorkbook()
+
+for (clust in clusters_tcell) {
+  cat("Processing cluster:", clust, "\n")
+  
+  cells_in_cluster_t <- WhichCells(tcell, idents = clust)
+  subset_obj_t <- subset(tcell, cells = cells_in_cluster_t)
+  
+  # Check how many cells of each condition in this cluster
+  print(table(subset_obj_t@meta.data[[condition_col]]))
+  
+  # Set condition as identity class for DE testing
+  Idents(subset_obj_t) <- condition_col
+  
+  # Run DE only if both conditions are present
+  if (length(unique(Idents(subset_obj_t))) == 2) {
+    markers_t <- FindMarkers(subset_obj_t, ident.1 = "ethanol", ident.2 = "control",
+                             only.pos = FALSE,
+                             min.pct = 0.1,
+                             logfc.threshold = 0.1)
+    markers_t$gene <- rownames(markers_t)
+  } else {
+    markers_t <- data.frame(message = "Only one condition present in this cluster")
+  }
+  
+  addWorksheet(wb_t, sheetName = paste0("Cluster_", clust))
+  writeData(wb_t, sheet = paste0("Cluster_", clust), markers_t)
+}
+
+saveWorkbook(wb_t, file = "DEGs_ethanol_vs_control_per_cluster.xlsx", overwrite = TRUE)
+cat("Done! Excel file saved as DEGs_ethanol_vs_control_per_cluster.xlsx\n")
+
+
+```
+
+```{r}
+library(CellChat)
+library(patchwork)
+library(ggalluvial)
+# 1) Subset Seurat by condition
+seurat_control <- subset(seurat_harm_0.2, subset = condition == "control")
+seurat_ethanol <- subset(seurat_harm_0.2, subset = condition == "ethanol")
+# Set cluster labels safely before creating CellChat object
+seurat_control$cellchat_group <- factor(paste0("Cluster_", seurat_control$seurat_clusters))
+seurat_ethanol$cellchat_group <- factor(paste0("Cluster_", seurat_ethanol$seurat_clusters))
+
+
+# 2) Create CellChat objects
+data.input.ctrl <- GetAssayData(seurat_control, assay = "SCT", slot = "data")
+meta.ctrl <- data.frame(group = seurat_control$seurat_clusters)
+rownames(meta.ctrl) <- colnames(seurat_control)
+
+data.input.eth <- GetAssayData(seurat_ethanol, assay = "SCT", slot = "data")
+meta.eth <- data.frame(group = seurat_ethanol$seurat_clusters)
+rownames(meta.eth) <- colnames(seurat_ethanol)
+
+cellchat_control <- createCellChat(
+  object = data.input.ctrl,
+  meta = data.frame(group = seurat_control$cellchat_group),
+  group.by = "group"
+)
+
+cellchat_ethanol <- createCellChat(
+  object = data.input.eth,
+  meta = data.frame(group = seurat_ethanol$cellchat_group),
+  group.by = "group"
+)
+
+
+# --- Fix cluster labels to avoid double prefix / NULL levels ---
+cellchat_control@idents <- factor(paste0("Cluster_", Idents(seurat_control)))
+cellchat_ethanol@idents <- factor(paste0("Cluster_", Idents(seurat_ethanol)))
+
+# Ensure cluster levels are consistent across conditions
+all_clusters <- union(levels(cellchat_control@idents),
+                      levels(cellchat_ethanol@idents))
+
+cellchat_control@idents <- factor(cellchat_control@idents, levels = all_clusters)
+cellchat_ethanol@idents <- factor(cellchat_ethanol@idents, levels = all_clusters)
+
+# 3) Assign CellChatDB
+CellChatDB <- CellChatDB.mouse
+cellchat_control@DB <- CellChatDB
+cellchat_ethanol@DB <- CellChatDB
+
+# 4) Run preprocessing & analysis
+cellchat_control <- subsetData(cellchat_control)
+cellchat_control <- identifyOverExpressedGenes(cellchat_control)
+cellchat_control <- identifyOverExpressedInteractions(cellchat_control)
+cellchat_control <- computeCommunProb(cellchat_control)
+cellchat_control <- filterCommunication(cellchat_control, min.cells = 10)
+cellchat_control <- computeCommunProbPathway(cellchat_control)
+cellchat_control <- aggregateNet(cellchat_control)
+
+cellchat_ethanol <- subsetData(cellchat_ethanol)
+cellchat_ethanol <- identifyOverExpressedGenes(cellchat_ethanol)
+cellchat_ethanol <- identifyOverExpressedInteractions(cellchat_ethanol)
+cellchat_ethanol <- computeCommunProb(cellchat_ethanol)
+cellchat_ethanol <- filterCommunication(cellchat_ethanol, min.cells = 10)
+cellchat_ethanol <- computeCommunProbPathway(cellchat_ethanol)
+cellchat_ethanol <- aggregateNet(cellchat_ethanol)
+
+# 5) Merge for comparison
+cellchat.list <- list(control = cellchat_control, ethanol = cellchat_ethanol)
+cellchat.merge <- mergeCellChat(cellchat.list, add.names = names(cellchat.list))
+      # should show "Cluster_0", "Cluster_1", etc.
+ranknet_res <-rankNet(cellchat.merge, 
+        mode = "comparison", 
+        sources.use = "Cluster_2", 
+        targets.use = "Cluster_2", 
+        font.size = 7,
+        title = "T cell to T cell Communication",
+        stacked = T
+        )
+ranknet_res
+rankNet(cellchat.merge, 
+        mode = "comparison", 
+        sources.use = "Cluster_2", 
+        targets.use = "Cluster_2", 
+        font.size = 7,
+        title = "Global T cell Communication",
+        color.use = c("peachpuff3", "salmon"), 
+        stacked = T
+        )
+rankNet(cellchat.merge, 
+        mode = "comparison", 
+        sources.use = c("Cluster_0", "Cluster_3"),
+        targets.use = "Cluster_2", 
+        font.size = 7,
+        title = "Macrophage to T cell Communication", 
+        color.use = c("peachpuff3", "salmon"), 
+        stacked = T
+        )
+rankNet(cellchat.merge, 
+        mode = "comparison", 
+        sources.use =  "Cluster_5",
+        targets.use = "Cluster_2", 
+        font.size = 7,
+        title = "Tumor to T cell Communication"
+        )
+rankNet(cellchat.merge, 
+        mode = "comparison", 
+        sources.use =  "Cluster_5",
+        targets.use = c("Cluster_0", "Cluster_3"), 
+        font.size = 7,
+        title = "Tumor to Macrophage Communication",
+        color.use = c("peachpuff3", "salmon"), 
+        stacked = T
+        )
+
+
+netVisual_heatmap(cellchat_control, measure = "count")
+netVisual_heatmap(cellchat_ethanol, measure = "count")
+netVisual_heatmap(cellchat_control, measure = "weight")
+netVisual_heatmap(cellchat_ethanol, measure = "weight")
+
+cellchat_control <- netAnalysis_computeCentrality(cellchat_control, slot.name = "netP")
+cellchat_ethanol <- netAnalysis_computeCentrality(cellchat_ethanol, slot.name = "netP")
+
+plotGeneExpression(cellchat_control,signaling = "MHC-I", group.by = "group")
+plotGeneExpression(cellchat_ethanol,signaling = "MHC-I", group.by = "group")
+
+plotGeneExpression(cellchat_control,signaling = "SPP1", group.by = "group")
+plotGeneExpression(cellchat_ethanol,signaling = "SPP1", group.by = "group")
+
+plotGeneExpression(cellchat_control,signaling = "GALECTIN", group.by = "group")
+plotGeneExpression(cellchat_ethanol,signaling = "GALECTIN", group.by = "group")
+
+netAnalysis_signalingRole_scatter(cellchat_control)
+netAnalysis_signalingRole_scatter(cellchat_ethanol)
+
+netVisual_chord_gene(cellchat_control,sources.use = "Cluster_5", targets.use = "Cluster_2", small.gap = 0.1, lab.cex = 0.4)
+netVisual_chord_gene(cellchat_ethanol,sources.use = "Cluster_5", targets.use = "Cluster_2", small.gap = 0.1, lab.cex = 0.4)
+
+pathway_info_con<- rankNet(cellchat_control, mode = "single")
+top_pathways_con <- rownames(pathway_info_con)[1:20]
+top_pathways_ethanol <- rownames(cellchat_ethanol)[1:20]
+
+comm_control <- subsetCommunication(cellchat_control)
+comm_ethanol <- subsetCommunication(cellchat_ethanol)
+comm_merge <- merge(
+  comm_control, comm_ethanol,
+  by = c("source", "target", "interaction_name_2", "pathway_name"),
+  suffixes = c("_control", "_ethanol")
+)
+
+pathway_changes <- comm_merge %>%
+  group_by(pathway_name) %>%
+  summarise(
+    mean_control = mean(prob_control, na.rm = TRUE),
+    mean_ethanol = mean(prob_ethanol, na.rm = TRUE),
+    diff = mean_ethanol - mean_control,
+    pval = wilcox.test(prob_control, prob_ethanol, paired = FALSE)$p.value
+  ) %>%
+  arrange(pval)
+
+cluster_changes <- comm_merge %>%
+  group_by(source, target, pathway_name) %>%
+  summarise(
+    mean_control = mean(prob_control, na.rm = TRUE),
+    mean_ethanol = mean(prob_ethanol, na.rm = TRUE),
+    diff = mean_ethanol - mean_control,
+    pval = wilcox.test(prob_control, prob_ethanol, paired = FALSE)$p.value
+  ) %>%
+  arrange(pval)
+
+cellchat.list <- list(control = cellchat_control, ethanol = cellchat_ethanol)
+cellchat.compare <- compareInteractions(cellchat.list, measure = "weight")
+cellchat.compare <- netAnalysis_diff(cellchat.list, type = "functional")
+rankNet(cellchat.compare)
+```
+
+```{r}
+library(ggplot2)
+library(dplyr)
+
+cluster_changes <- comm_merge %>%
+  group_by(source, target, pathway_name) %>%
+  summarise(
+    mean_control = mean(prob_control, na.rm = TRUE),
+    mean_ethanol = mean(prob_ethanol, na.rm = TRUE),
+    diff = mean_ethanol - mean_control,
+    pval = tryCatch(
+      t.test(prob_control, prob_ethanol)$p.value,
+      error = function(e) NA_real_
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(padj = p.adjust(pval, method = "BH")) %>%
+  arrange(padj)
+
+tumor_outgoing <- cluster_changes %>%
+  filter(source == "Cluster_5")
+
+tumor_incoming <- cluster_changes %>%
+  filter(target == "Cluster_5")
+
+tumor_out_pathways <- tumor_outgoing %>%
+  group_by(pathway_name) %>%
+  summarise(
+    diff = mean(diff, na.rm = TRUE),
+    padj = min(padj, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(padj)
+
+tumor_in_pathways <- tumor_incoming %>%
+  group_by(pathway_name) %>%
+  summarise(
+    diff = mean(diff, na.rm = TRUE),
+    padj = min(padj, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(padj)
+
+library(ggplot2)
+library(patchwork) # for combining plots
+
+p_out <- ggplot(tumor_out_pathways %>% slice(1:10),
+                aes(x = reorder(pathway_name, diff), y = diff, fill = diff > 0)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "red", "FALSE" = "blue")) +
+  labs(title = "Cluster 5 Outgoing (Sender)", y = "Δ Ethanol - Control", x = "Pathway") +
+  theme_bw()
+
+p_in <- ggplot(tumor_in_pathways %>% slice(1:10),
+               aes(x = reorder(pathway_name, diff), y = diff, fill = diff > 0)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "red", "FALSE" = "blue")) +
+  labs(title = "Cluster 5 Incoming (Receiver)", y = "Δ Ethanol - Control", x = "Pathway") +
+  theme_bw()
+
+p_out + p_in
+
+
+
+
+```
+
+
+Tumor Signaling (Both To and From)
+```{r}
+tumor_net <- cluster_changes %>%
+  filter(source == "Cluster_5" | target == "Cluster_5") 
+
+library(igraph)
+
+# Create graph from data frame
+g <- graph_from_data_frame(
+  d = tumor_net %>%
+    select(source, target, diff, padj, pathway_name),
+  directed = TRUE,
+  vertices = data.frame(
+    name = unique(c(tumor_net$source, tumor_net$target))
+  )
+)
+
+install.packages("ggraph")
+library(ggraph)
+library(ggplot2)
+
+ggraph(g, layout = "fr") +
+  geom_edge_link(aes(color = diff, width = abs(diff)),
+                 arrow = arrow(length = unit(3, "mm")), alpha = 0.8) +
+  geom_node_point(size = 8, color = "grey30") +
+  geom_node_text(aes(label = name), repel = TRUE, color = "black") +
+  scale_edge_color_gradient2(low = "blue", mid = "white", high = "red") +
+  facet_edges(~ pathway_name) +
+  theme_void()
+
+# Example: filter your differential signaling results
+tumor_ethanol <- subset(tumor_net, diff > 0)    # ethanol up
+tumor_control <- subset(tumor_net, diff < 0)    # control up
+
+tumor_ethanol_filt <- tumor_ethanol[tumor_ethanol$diff > 0.01, ]
+tumor_control_filt <- tumor_control[tumor_control$diff < -0.01, ]
+
+library(RColorBrewer)
+library(randomcoloR)
+
+all_pathways <- unique(c(tumor_ethanol_filt$pathway_name, tumor_control_filt$pathway_name))
+
+pathway_cols <- setNames(
+  distinctColorPalette(length(all_pathways)),
+  all_pathways
+)
+
+pplot_tumor_chord <- function(df, title) {
+  # Pathways actually present
+  pathways_present <- unique(df$pathway_name)
+  
+  # Subset global palette safely
+  pathway_cols_subset <- pathway_cols[names(pathway_cols) %in% pathways_present]
+  
+  # Prepare chord data
+  chord_df <- df %>%
+    mutate(
+      edge_col = pathway_cols[pathway_name],  # direct lookup from global palette
+      edge_lwd = scales::rescale(abs(diff), to = c(1, 5))
+    )
+  
+  circos.clear()
+  circos.par(start.degree = 90, gap.degree = 4)
+  
+  chordDiagram(
+    x = chord_df[, c("source", "target")],
+    col = chord_df$edge_col,
+    grid.col = "grey30",
+    transparency = 0.2,
+    directional = 1,
+    direction.type = "arrows",
+    link.lwd = chord_df$edge_lwd,
+    annotationTrack = NULL
+  )
+  
+  # Add cluster labels (repelled outward a bit more)
+  circos.trackPlotRegion(
+    track.index = 1,
+    ylim = c(0, 1),
+    panel.fun = function(x, y) {
+      sector.name <- get.cell.meta.data("sector.index")
+      xlim <- get.cell.meta.data("xlim")
+      ylim <- get.cell.meta.data("ylim")
+      
+      circos.text(
+        x = mean(xlim), 
+        y = ylim[2] + 0.9,   # push labels further out
+        labels = sector.name,
+        facing = "bending.inside", niceFacing = TRUE,
+        adj = c(0.5, 0.5), cex = 0.9
+      )
+    }, bg.border = NA
+  )
+  
+  title(title)
+  
+  # Legend only for pathways present
+  legend("topleft",
+         legend = names(pathway_cols_subset),
+         col = pathway_cols_subset,
+         lwd = 3,
+         bty = "n",
+         cex = 0.7,
+         title = "Pathways")
+}
+
+# Ethanol ↑
+plot_tumor_chord(tumor_ethanol, "Cluster 5 Communication: Up in Ethanol")
+
+# Control ↑
+plot_tumor_chord(tumor_control, "Cluster 5 Communication: Up in Control")
+
+```
+
+
+```{r}
+library(dplyr)
+library(igraph)
+library(ggraph)
+library(ggplot2)
+library(RColorBrewer)
+library(randomcoloR)
+library(circlize)
+
+# --- 1. Filter for Cluster_2 edges ---
+tcell_net <- cluster_changes %>%
+  filter(source == "Cluster_2" | target == "Cluster_2") 
+
+# --- 2. Create igraph object ---
+g <- graph_from_data_frame(
+  d = tcell_net %>% select(source, target, diff, pval, pathway_name),
+  directed = TRUE,
+  vertices = data.frame(name = unique(c(tcell_net$source, tcell_net$target)))
+)
+
+# --- 3. Optional ggraph network plot ---
+ggraph(g, layout = "fr") +
+  geom_edge_link(aes(color = diff, width = abs(diff)),
+                 arrow = arrow(length = unit(3, "mm")), alpha = 0.8) +
+  geom_node_point(size = 8, color = "grey30") +
+  geom_node_text(aes(label = name), repel = TRUE, color = "black") +
+  scale_edge_color_gradient2(low = "blue", mid = "white", high = "red") +
+  facet_edges(~ pathway_name) +
+  theme_void()
+
+# --- 4. Filter for differential signaling ---
+tcell_sig_etoh <- tcell_net %>% filter(diff >= 0.001)   # ethanol ↑
+tcell_sig_con <- tcell_net %>% filter(diff < -0.001 )   # control ↑
+
+tcell_sig_etoh <- tcell_sig_etoh %>% filter(pval < 0.2)   # ethanol ↑
+tcell_sig_con <- tcell_sig_con %>% filter(pval < 0.2)   # control ↑
+
+# --- 5. Pathway colors ---
+all_pathways_t <- unique(c(tcell_sig_etoh$pathway_name, tcell_sig_con$pathway_name))
+pathway_cols_t <- setNames(distinctColorPalette(length(all_pathways_t)), all_pathways_t)
+
+# --- 6. Chord diagram function ---
+plot_tcell_chord <- function(df, title) {
+  # Pathways present in this dataset
+  pathways_present <- unique(df$pathway_name)
+  
+  # Subset global palette
+  pathway_cols_subset <- pathway_cols_t[names(pathway_cols_t) %in% pathways_present]
+  
+  # Prepare chord data
+  chord_df <- df %>%
+    mutate(
+      edge_col = pathway_cols_subset[pathway_name],
+      edge_lwd = scales::rescale(abs(diff), to = c(1, 5))
+    )
+  
+  # Clear previous plot
+  circos.clear()
+  circos.par(start.degree = 90, gap.degree = 4)
+  
+  # Create chord diagram
+  chordDiagram(
+    x = chord_df[, c("source", "target")],
+    col = chord_df$edge_col,
+    grid.col = "grey30",
+    transparency = 0.2,
+    directional = 1,
+    direction.type = "arrows",
+    link.lwd = chord_df$edge_lwd,
+    annotationTrack = NULL
+  )
+  
+  # Add cluster labels
+  circos.trackPlotRegion(
+    track.index = 1,
+    ylim = c(0, 1),
+    panel.fun = function(x, y) {
+      sector.name <- get.cell.meta.data("sector.index")
+      xlim <- get.cell.meta.data("xlim")
+      ylim <- get.cell.meta.data("ylim")
+      
+      circos.text(
+        x = mean(xlim),
+        y = ylim[2] + 0.5,
+        labels = sector.name,
+        facing = "bending.inside",
+        niceFacing = TRUE,
+        adj = c(0.5, 0.5),
+        cex = 0.9
+      )
+    },
+    bg.border = NA
+  )
+  
+  title(title)
+  
+  # Add legend
+  legend("topleft",
+         legend = names(pathway_cols_subset),
+         col = pathway_cols_subset,
+         lwd = 3,
+         bty = "n",
+         cex = 0.7,
+         title = "Pathways")
+}
+
+# --- 7. Plot ---
+plot_tcell_chord(tcell_sig_etoh, "T Cell Communication: Up in Ethanol")
+plot_tcell_chord(tcell_sig_con, "T Cell Communication: Up in Control")
+
+```
+
+GSEA for scRNA using irGSEA
+```{r}
+library(irGSEA)
+library(doMC)
+
+# First generate scores
+seurat_harm_0.2 <- irGSEA.score(
+  object = seurat_harm_0.2,
+  assay = "SCT",
+  slot = "data",
+  species = "Mus musculus",
+  geneset = "KEGG",        # or custom gene set list
+  method =  "ssgsea"
+)
+
+# Then integrate / test for differential gene sets
+irGSEA.result.cluster <- irGSEA.integrate(
+  object = seurat_harm_0.2 ,
+  group.by = "seurat_clusters",
+  method = c("AUCell","UCell", "singscore", "ssgsea")
+)
+
+# Then integrate / test for differential gene sets
+irGSEA.result.etoh <- irGSEA.integrate(
+  object = seurat_harm_0.2 ,
+  group.by = "condition",
+  method = c("AUCell","UCell", "singscore", "ssgsea")
+)
+
+
+
+
+#Heatmap for both clusters and ethanol together
+
+seurat_harm_0.2$cluster_condition <- paste0(
+  seurat_harm_0.2$seurat_clusters, "_", seurat_harm_0.2$condition
+)
+
+table(seurat_harm_0.2$cluster_condition)
+irGSEA.result.cluster_condition <- irGSEA.integrate(
+  object   = seurat_harm_0.2,
+  group.by = "cluster_condition",
+  method   = c("AUCell","UCell", "singscore", "ssgsea")  # match the ones available in your object
+)
+
+pdf("Heatmap_GSEA_Cluster_Condition", width = 20, height = 10)
+irGSEA.heatmap(irGSEA.result.cluster_condition, method = "UCell")
+dev.off()
+
+#print results of heatmap to excel file
+library(dplyr)
+library(tidyr)
+library(openxlsx)
+
+methods_available <- c("AUCell","UCell", "singscore", "ssgsea")  # AUCell optional
+clusters <- unique(gsub("_(control|ethanol)$", "", irGSEA.result.cluster_condition$UCell$cluster))
+wb <- createWorkbook()
+
+for (clust in clusters) {
+  cat("Processing cluster:", clust, "\n")
+  
+  sheet_list <- list()
+  
+  for (method in methods_available) {
+    df <- irGSEA.result.cluster_condition[[method]]
+    
+    # Filter to current cluster, both conditions
+    clust_df <- df %>%
+      filter(cluster %in% c(paste0(clust, "_control"), paste0(clust, "_ethanol"))) %>%
+      select(Name, cluster, avg_diff, p_val, p_val_adj)
+    
+    # Pivot wider for avg_diff
+    clust_wide_score <- clust_df %>%
+      select(Name, cluster, avg_diff) %>%
+      pivot_wider(names_from = cluster, values_from = avg_diff) %>%
+      mutate(diff_ethanol_vs_control = !!sym(paste0(clust, "_ethanol")) - 
+                                         !!sym(paste0(clust, "_control")))
+    
+    # Pivot wider for p_val
+    clust_wide_pval <- clust_df %>%
+      select(Name, cluster, p_val) %>%
+      pivot_wider(names_from = cluster, values_from = p_val)
+    
+    # Join score and p-value tables
+    clust_wide <- left_join(clust_wide_score, clust_wide_pval, by = "Name", suffix = c("_score", "_pval"))
+    
+    clust_wide$method <- method
+    sheet_list[[method]] <- clust_wide
+  }
+  
+  # Combine all methods into one sheet
+  combined_sheet <- bind_rows(sheet_list)
+  
+  # Add sheet to workbook
+  addWorksheet(wb, sheetName = paste0("Cluster_", clust))
+  writeData(wb, sheet = paste0("Cluster_", clust), combined_sheet)
+}
+
+# Save workbook
+saveWorkbook(wb, file = "irGSEA_ethanol_vs_control_per_cluster_with_pval.xlsx", overwrite = TRUE)
+cat("Done! Excel file saved as irGSEA_ethanol_vs_control_per_cluster_with_pval.xlsx\n")
+
+
+
+
+```
+
+Repeat for T cell Clusters
+```{r}
+# First generate scores
+tcell <- irGSEA.score(
+  object = tcell,
+  assay = "SCT",
+  slot = "data",
+  species = "Mus musculus",
+  geneset = "KEGG",        # or custom gene set list
+  method =  "ssgsea"
+)
+
+# Then integrate / test for differential gene sets
+tcell_cluster <- irGSEA.integrate(
+  object = tcell ,
+  group.by = "seurat_clusters",
+  method = "ssgsea"
+)
+
+# Then integrate / test for differential gene sets
+tcell_condition <- irGSEA.integrate(
+  object = tcell,
+  group.by = "condition",
+  method =  "ssgsea"
+)
+
+
+tcell$cluster_condition <- paste0(
+  tcell$seurat_clusters, "_", tcell$condition
+)
+
+
+tcell.cluster_condition <- irGSEA.integrate(
+  object   = tcell,
+  group.by = "cluster_condition",
+  method   = "ssgsea"  # match the ones available in your object
+)
+
+methods_available <- "ssgsea"  # AUCell optional
+clusters <- unique(gsub("_(control|ethanol)$", "", tcell.cluster_condition$ssgsea$cluster))
+wb <- createWorkbook()
+
+for (clust in clusters) {
+  cat("Processing cluster:", clust, "\n")
+  
+  sheet_list <- list()
+  
+  for (method in methods_available) {
+    df <- tcell.cluster_condition[[method]]
+    
+    # Filter to current cluster, both conditions
+    clust_df <- df %>%
+      filter(cluster %in% c(paste0(clust, "_control"), paste0(clust, "_ethanol"))) %>%
+      select(Name, cluster, avg_diff, p_val, p_val_adj)
+    
+    # Pivot wider for avg_diff
+    clust_wide_score <- clust_df %>%
+      select(Name, cluster, avg_diff) %>%
+      pivot_wider(names_from = cluster, values_from = avg_diff) %>%
+      mutate(diff_ethanol_vs_control = !!sym(paste0(clust, "_ethanol")) - 
+                                         !!sym(paste0(clust, "_control")))
+    
+    # Pivot wider for p_val
+    clust_wide_pval <- clust_df %>%
+      select(Name, cluster, p_val) %>%
+      pivot_wider(names_from = cluster, values_from = p_val)
+    
+    # Join score and p-value tables
+    clust_wide <- left_join(clust_wide_score, clust_wide_pval, by = "Name", suffix = c("_score", "_pval"))
+    
+    clust_wide$method <- method
+    sheet_list[[method]] <- clust_wide
+  }
+  
+  # Combine all methods into one sheet
+  combined_sheet <- bind_rows(sheet_list)
+  
+  # Add sheet to workbook
+  addWorksheet(wb, sheetName = paste0("Cluster_", clust))
+  writeData(wb, sheet = paste0("Cluster_", clust), combined_sheet)
+}
+
+# Save workbook
+saveWorkbook(wb, file = "irGSEA_ethanol_vs_control_tcell.xlsx", overwrite = TRUE)
+cat("Done! Excel file saved as irGSEA_ethanol_vs_control_tcell.xlsx\n")
+```
+
+```{r}
+seurat_control <- irGSEA.score(
+  object = seurat_control,
+  assay = "SCT",
+  slot = "data",
+  msigdb = T,
+  species = "Mus musculus",
+  category = "C5",
+  subcategory = "GO:BP",
+  method =  "ssgsea"
+)
+seurat_ethanol <- irGSEA.score(
+  object = seurat_ethanol,
+  assay = "SCT",
+  slot = "data",
+  msigdb = T,
+  species = "Mus musculus",
+  category = "C5",
+  subcategory = "GO:BP",        
+  method =  "ssgsea"
+)
+
+seurat_control@assays$GOBP <- seurat_control@assays$ssgsea
+seurat_control@assays$ssgsea <- NULL
+
+seurat_ethanol@assays$GOBP <- seurat_ethanol@assays$ssgsea
+seurat_ethanol@assays$ssgsea <- NULL
+
+seurat_control <- irGSEA.score(
+  object = seurat_control,
+  assay = "SCT",
+  slot = "data",
+  msigdb = T,
+  species = "Mus musculus",
+  category = "H",
+  method =  "ssgsea"
+)
+seurat_ethanol <- irGSEA.score(
+  object = seurat_ethanol,
+  assay = "SCT",
+  slot = "data",
+  msigdb = T,
+  species = "Mus musculus",
+  category = "H",
+  method =  "ssgsea"
+)
+seurat_control@assays$Hallmark <- seurat_control@assays$ssgsea
+seurat_control@assays$ssgsea <- NULL
+
+seurat_ethanol@assays$Hallmark <- seurat_ethanol@assays$ssgsea
+seurat_ethanol@assays$ssgsea <- NULL
+
+seurat_control <- irGSEA.score(
+  object = seurat_control,
+  assay = "SCT",
+  slot = "data",
+  msigdb = T,
+  species = "Mus musculus",
+  category = "C2",
+  subcategory = "CP:BIOCARTA",
+  method =  "ssgsea"
+)
+seurat_ethanol <- irGSEA.score(
+  object = seurat_ethanol,
+  assay = "SCT",
+  slot = "data",
+  msigdb = T,
+  species = "Mus musculus",
+  category = "C2",
+  subcategory = "CP:BIOCARTA",        
+  method =  "ssgsea"
+)
+seurat_control@assays$BioCarta <- seurat_control@assays$ssgsea
+seurat_control@assays$ssgsea <- NULL
+
+seurat_ethanol@assays$BioCarta <- seurat_ethanol@assays$ssgsea
+seurat_ethanol@assays$ssgsea <- NULL
+
+GSEA_res_con <- irGSEA.integrate(
+  object   = seurat_control,
+  group.by = "seurat_clusters",
+  method   =  "ssgsea"  # match the ones available in your object
+)
+GSEA_res_etoh <- irGSEA.integrate(
+  object   = seurat_ethanol,
+  assay = c("Biocarta", "Hallmark", "GOBP"),
+  group.by = "seurat_clusters",
+  method   =  "ssgsea"  # match the ones available in your object
+)
+
+bubble.plot_con <- irGSEA.bubble(object = GSEA_res_con, 
+                                    method = "ssgsea", 
+                                    top = 30
+                                )
+                                    
+bubble.plot_con 
+bubble.plot_etoh <- irGSEA.bubble(object = GSEA_res_etoh, 
+                                    method = "ssgsea", 
+                                    top = 30
+                                )
+                                    
+bubble.plot_etoh 
+
+tcell_con <- subset(tcell, tcell@meta.data$condition == "control")
+tcell_etoh <- subset(tcell, tcell@meta.data$condition == "ethanol")
+
+tcell_con <- irGSEA.score(
+  object = tcell_con,
+  assay = "SCT",
+  slot = "data",
+  msigdb = T,
+  species = "Mus musculus",
+  category = "C5",
+  subcategory = "GO:BP",
+  method =  "ssgsea"
+)
+
+tcell_etoh <- irGSEA.score(
+  object = tcell_etoh,
+  assay = "SCT",
+  slot = "data",
+  msigdb = T,
+  species = "Mus musculus",
+  category = "C5",
+  subcategory = "GO:BP",
+  method =  "ssgsea"
+)
+GSEA_tcell_con <- irGSEA.integrate(
+  object   = tcell_con,
+  group.by = "seurat_clusters",
+  method   =  "ssgsea"  # match the ones available in your object
+)
+GSEA_tcell_etoh <- irGSEA.integrate(
+  object   = tcell_etoh,
+  group.by = "seurat_clusters",
+  method   =  "ssgsea"  # match the ones available in your object
+)
+
+```
+
+
+
+Looking at specific gene set enrichments analysis
+```{r}
+# --- 1. Load packages ---
+if (!require(msigdbr)) install.packages("msigdbr")
+if (!requireNamespace("remotes", quietly = TRUE)) install.packages("remotes")
+if (!require(irGSEA)) remotes::install_github("JinmiaoChenLab/irGSEA")
+if (!require(openxlsx)) install.packages("openxlsx")
+
+library(Seurat)
+library(dplyr)
+library(msigdbr)
+library(irGSEA)
+library(openxlsx)
+
+# --- 4. Extract ssGSEA scores ---
+assay_name <- "ssgsea"
+if (!(assay_name %in% Assays(tcell_con))) assay_name <- DefaultAssay(tcell_con)
+
+ssgsea_con <- GetAssayData(tcell_con, assay = assay_name)
+ssgsea_etoh <- GetAssayData(tcell_etoh, assay = assay_name)
+
+# --- 5. Add cluster and condition labels ---
+df_con <- as.data.frame(t(ssgsea_con))
+df_con$cluster <- Idents(tcell_con)
+df_con$condition <- "Control"
+
+df_etoh <- as.data.frame(t(ssgsea_etoh))
+df_etoh$cluster <- Idents(tcell_etoh)
+df_etoh$condition <- "Ethanol"
+
+# --- 6. Combine and summarise ---
+df_all <- bind_rows(df_con, df_etoh) %>%
+  relocate(condition, cluster)
+
+cluster_means <- df_all %>%
+  group_by(condition, cluster) %>%
+  summarise(across(where(is.numeric), mean, na.rm = TRUE), .groups = "drop")
+
+# --- 7. Differential enrichment (Δ = ethanol - control) ---
+diff_list <- list()
+for (cl in intersect(unique(df_con$cluster), unique(df_etoh$cluster))) {
+  con_sub <- df_con %>% filter(cluster == cl)
+  etoh_sub <- df_etoh %>% filter(cluster == cl)
+  common_pathways <- intersect(
+    colnames(con_sub)[!colnames(con_sub) %in% c("cluster", "condition")],
+    colnames(etoh_sub)[!colnames(etoh_sub) %in% c("cluster", "condition")]
+  )
+
+  diffs <- data.frame(
+    pathway = common_pathways,
+    cluster = cl,
+    mean_control = colMeans(con_sub[, common_pathways], na.rm = TRUE),
+    mean_ethanol = colMeans(etoh_sub[, common_pathways], na.rm = TRUE)
+  )
+  diffs$delta <- diffs$mean_ethanol - diffs$mean_control
+  diffs$p_value <- sapply(common_pathways, function(pw) {
+    vals1 <- etoh_sub[[pw]]; vals2 <- con_sub[[pw]]
+    if (all(is.na(vals1)) || all(is.na(vals2))) return(NA)
+    t.test(vals1, vals2)$p.value
+  })
+  diffs$FDR <- p.adjust(diffs$p_value, method = "BH")
+  diff_list[[as.character(cl)]] <- diffs
+}
+
+diff_results <- bind_rows(diff_list) %>% arrange(FDR)
+
+# --- 8. Export to Excel ---
+write.xlsx(
+  list(
+    "Cluster_Means" = cluster_means,
+    "Differential_Enrichment" = diff_results
+  ),
+  file = "GOBP_Differential_Enrichment_by_TCellCluster.xlsx",
+  overwrite = TRUE
+)
+
+
+
+```
+
+```{r}
+# --- 1. Load libraries ---
+if (!require(dplyr)) install.packages("dplyr")
+if (!require(openxlsx)) install.packages("openxlsx")
+library(Seurat)
+library(dplyr)
+library(openxlsx)
+
+# --- 2. Extract ssGSEA data from both Seurat objects ---
+assay_name <- "ImmunoSig"  # adjust if named differently
+
+# Control
+ssgsea_con <- GetAssayData(seurat_control, assay = assay_name, slot = "data")
+df_con <- as.data.frame(t(ssgsea_con))
+df_con$cluster <- Idents(seurat_control)
+df_con$condition <- "Control"
+
+# Ethanol
+ssgsea_etoh <- GetAssayData(seurat_ethanol, assay = assay_name, slot = "data")
+df_etoh <- as.data.frame(t(ssgsea_etoh))
+df_etoh$cluster <- Idents(seurat_ethanol)
+df_etoh$condition <- "Ethanol"
+
+# --- 3. Combine data ---
+df_all <- bind_rows(df_con, df_etoh) %>%
+  relocate(condition, cluster)
+
+# --- 4. Compute cluster-level mean enrichment ---
+cluster_means <- df_all %>%
+  group_by(condition, cluster) %>%
+  summarise(across(where(is.numeric), mean, na.rm = TRUE), .groups = "drop")
+
+# --- 5. Differential enrichment (Δ = ethanol - control) ---
+diff_list <- list()
+
+for (cl in intersect(unique(df_con$cluster), unique(df_etoh$cluster))) {
+  con_sub <- df_con %>% filter(cluster == cl)
+  etoh_sub <- df_etoh %>% filter(cluster == cl)
+
+  # Identify common pathways
+  common_pathways <- intersect(
+    colnames(con_sub)[!colnames(con_sub) %in% c("cluster", "condition")],
+    colnames(etoh_sub)[!colnames(etoh_sub) %in% c("cluster", "condition")]
+  )
+
+  # Compute means, deltas, p-values
+  diffs <- data.frame(
+    pathway = common_pathways,
+    cluster = cl,
+    mean_control = colMeans(con_sub[, common_pathways], na.rm = TRUE),
+    mean_ethanol = colMeans(etoh_sub[, common_pathways], na.rm = TRUE)
+  )
+
+  diffs$delta <- diffs$mean_ethanol - diffs$mean_control
+  diffs$p_value <- sapply(common_pathways, function(pw) {
+    vals1 <- etoh_sub[[pw]]
+    vals2 <- con_sub[[pw]]
+    if (all(is.na(vals1)) || all(is.na(vals2))) return(NA)
+    t.test(vals1, vals2)$p.value
+  })
+  diffs$FDR <- p.adjust(diffs$p_value, method = "BH")
+
+  diff_list[[as.character(cl)]] <- diffs
+}
+
+diff_results <- bind_rows(diff_list) %>%
+  arrange(FDR)
+
+# --- 6. Export results to Excel ---
+write.xlsx(
+  list(
+    "Cluster_Means" = cluster_means,
+    "Differential_Enrichment" = diff_results
+  ),
+  file = "Mouse_Immuno_Differential_Enrichment.xlsx",
+  overwrite = TRUE
+)
+
+message("Mouse_Immuno_Enrichment.xlsx created.")
+
+
+```
+```{r}
+
+library(ggplot2)
+
+ggplot(gsea_combined, aes(x = condition, y = pathway)) +
+  geom_point(aes(size = abs(NES), color = -log10(padj))) +
+  scale_color_gradient(low = "blue", high = "red") +
+  scale_size(range = c(3, 8)) +
+  theme_bw() +
+  labs(
+    x = "",
+    y = "",
+    title = "irGSEA Dot Plot: Control vs Ethanol",
+    color = "-log10(adj p-value)",
+    size = "|NES|"
+  ) +
+  theme(axis.text.y = element_text(size = 9))
+
+```
+
+
+```{r}
+object.list <- list(Control = cellchat_control, Ethanol = cellchat_ethanol)
+
+cellchat.merge.rl <- mergeCellChat(object.list, add.names = names(object.list))
+compareInteractions(cellchat.merge.rl)
+netVisual_diffInteraction(cellchat.merge.rl, measure = "weight")
+
+pos.dataset = "Ethanol"
+features.name = pos.dataset
+cellchat.merge.rl <- identifyOverExpressedGenes(
+  cellchat.merge.rl,
+  group.dataset = "datasets",   # "datasets" column created by mergeCellChat
+  pos.dataset = pos.dataset,    # which dataset you’re testing for upregulation
+  features.name = features.name,
+  only.pos = FALSE,             # get both up and down
+  thresh.pc = 0.1,
+  thresh.fc = 0.1,
+  thresh.p = 1
+)
+net <- netMappingDEG(cellchat.merge.rl, features.name = features.name)
+
+net.up <- subsetCommunication(
+  cellchat.merge.rl,
+  net = net,
+  datasets = "Ethanol",
+  ligand.logFC = 0.5,      # minimum log fold change for ligand
+  receptor.logFC = NULL    # any receptor
+)
+
+net.down <- subsetCommunication(
+  cellchat.merge.rl,
+  net = net,
+  datasets = "Control",
+  ligand.logFC = -0.1,
+  receptor.logFC = -0.1
+)
+gene.up <- extractGeneSubsetFromPair(net.up, cellchat.merge.rl)
+gene.down <- extractGeneSubsetFromPair(net.down, cellchat.merge.rl)
+
+pairLR.use.up = net.up[, "interaction_name", drop = F]
+
+netVisual_bubble(
+  cellchat.merge.rl,
+  pairLR.use = pairLR.use.up,
+  comparison = c(1, 2),
+  sources.use = "Cluster_5",
+  targets.use = "Cluster_2",
+  remove.isolate = TRUE,
+  title.name = "Up-regulated signaling in Ethanol",
+  angle.x = 360
+)
+
+netVisual_chord_gene(object.list[[2]], sources.use = "Cluster_5", targets.use = "Cluster_2", slot.name = 'net', net = net.up, lab.cex = 0.6, small.gap = 1.0, title.name = paste0("Up-regulated signaling in ", names(object.list)[2]))
+
+
+
+
+
+```
+
+
